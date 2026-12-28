@@ -1,24 +1,54 @@
-﻿"""
+"""
 Kaltum JobHub — FastAPI Backend
 Adzuna + Remotive job search
 Deploy on Render.com
 """
-from fastapi import FastAPI, HTTPException
+from collections import defaultdict, deque
+from fastapi import FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import Optional
 import anthropic
 import httpx
 import os
+import time
 
-app = FastAPI(title="Kaltum JobHub API", version="1.3.0")
+app = FastAPI(title="Kaltum JobHub API", version="1.3.1")
+
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.getenv(
+        "ALLOWED_ORIGINS",
+        "https://careers.kaltum.com,https://kaltum.com,https://www.kaltum.com,https://kaltum-jobhub.vercel.app,http://localhost:3000",
+    ).split(",")
+    if o.strip()
+]
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Content-Type", "Authorization"],
 )
+
+AI_RATE_WINDOW_SEC = 60
+AI_RATE_MAX_REQUESTS = 10
+_ai_ip_hits: dict[str, deque[float]] = defaultdict(deque)
+
+
+def enforce_ai_rate_limit(request: Request) -> None:
+    ip = (
+        request.headers.get("cf-connecting-ip")
+        or request.headers.get("x-real-ip")
+        or (request.client.host if request.client else "anonymous")
+    )
+    now = time.monotonic()
+    q = _ai_ip_hits[ip]
+    while q and now - q[0] > AI_RATE_WINDOW_SEC:
+        q.popleft()
+    if len(q) >= AI_RATE_MAX_REQUESTS:
+        raise HTTPException(status_code=429, detail="AI rate limit reached. Please wait a minute and try again.")
+    q.append(now)
 
 ANTHROPIC_API_KEY = os.getenv("ANTHROPIC_API_KEY", "")
 ADZUNA_APP_ID = os.getenv("ADZUNA_APP_ID", "")
@@ -29,16 +59,16 @@ USAJOBS_USER_AGENT = os.getenv("USAJOBS_USER_AGENT", "")
 
 # Models
 class CoverLetterRequest(BaseModel):
-    company: str
-    title: str
-    job_description: Optional[str] = ""
-    background: Optional[str] = ""
-    tone: Optional[str] = "professional"
+    company: str = Field(..., min_length=1, max_length=120)
+    title: str = Field(..., min_length=1, max_length=120)
+    job_description: Optional[str] = Field(default="", max_length=4000)
+    background: Optional[str] = Field(default="", max_length=2500)
+    tone: Optional[str] = Field(default="professional", max_length=32)
 
 
 class ResumeEnhanceRequest(BaseModel):
-    experience: str
-    target_role: Optional[str] = ""
+    experience: str = Field(..., min_length=1, max_length=4000)
+    target_role: Optional[str] = Field(default="", max_length=120)
 
 
 # Health
@@ -257,8 +287,9 @@ async def search_jobs(
 
 # Cover Letter
 @app.post("/ai/cover-letter")
-async def generate_cover_letter(req: CoverLetterRequest):
+async def generate_cover_letter(req: CoverLetterRequest, http_req: Request):
     """Generate a personalized cover letter using Claude AI."""
+    enforce_ai_rate_limit(http_req)
     if not ANTHROPIC_API_KEY:
         raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not configured")
 
@@ -298,14 +329,15 @@ Rules:
             "title": req.title
         }
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=502, detail="AI cover letter service is temporarily unavailable.")
 
 
 # Resume Enhance
 @app.post("/ai/enhance-resume")
-async def enhance_resume(req: ResumeEnhanceRequest):
+async def enhance_resume(req: ResumeEnhanceRequest, http_req: Request):
     """Enhance resume bullet points using Claude AI."""
+    enforce_ai_rate_limit(http_req)
     if not ANTHROPIC_API_KEY:
         raise HTTPException(status_code=500, detail="ANTHROPIC_API_KEY not configured")
 
@@ -327,5 +359,5 @@ Return ONLY the improved bullet points, with no explanation:
 
         return {"enhanced": message.content[0].text}
 
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+    except Exception:
+        raise HTTPException(status_code=502, detail="AI resume enhancement service is temporarily unavailable.")
